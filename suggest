@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""suggest: describe what you want to do in plain English; get a shell command back.
+
+Environment variables:
+  SUGGEST_MODEL   Ollama model to use       (default: qwen2.5-coder:14b)
+  SUGGEST_SHELL   Target shell              (default: zsh)
+  SUGGEST_LEVEL   Explanation level         (default: expert, e.g. beginner/intermediate/expert)
+  OLLAMA_URL      Base URL for Ollama API   (default: http://localhost:11434)
+
+Usage:
+  suggest list python files modified in the last week
+  suggest show disk usage of each subdirectory sorted by size
+"""
+
+import json
+import os
+import sys
+import urllib.request
+import urllib.error
+
+# ── Configuration ─────────────────────────────────────────────────────────────
+
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+MODEL      = os.environ.get("SUGGEST_MODEL", "qwen2.5-coder:14b")
+SHELL      = os.environ.get("SUGGEST_SHELL", "zsh")
+LEVEL      = os.environ.get("SUGGEST_LEVEL", "expert")
+
+# ── Terminal I/O (always /dev/tty so stdout capture by the wrapper is clean) ──
+
+try:
+    _tty = open("/dev/tty", "r+", buffering=1)
+except OSError:
+    class _Fallback:                          # noqa: used as fallback only
+        def write(self, s): sys.stderr.write(s)
+        def flush(self):    sys.stderr.flush()
+        def readline(self): return sys.stdin.readline()
+    _tty = _Fallback()
+
+
+def tprint(*args, sep=" ", end="\n"):
+    _tty.write(sep.join(str(a) for a in args) + end)
+    _tty.flush()
+
+
+def tread() -> str:
+    return _tty.readline().strip()
+
+
+# ── ANSI ──────────────────────────────────────────────────────────────────────
+
+BOLD  = "\033[1m"
+DIM   = "\033[2m"
+GREEN = "\033[32m"
+CYAN  = "\033[36m"
+RESET = "\033[0m"
+
+# ── Ollama API ────────────────────────────────────────────────────────────────
+
+def _post(messages: list, stream: bool):
+    payload = json.dumps({
+        "model": MODEL,
+        "messages": messages,
+        "stream": stream,
+    }).encode()
+    req = urllib.request.Request(
+        f"{OLLAMA_URL}/api/chat",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        return urllib.request.urlopen(req, timeout=120)
+    except urllib.error.URLError as exc:
+        tprint(f"\n{BOLD}Error:{RESET} cannot reach Ollama at {OLLAMA_URL}")
+        tprint(f"  {exc.reason}")
+        tprint("  Is Ollama running?  Try: ollama serve")
+        sys.exit(1)
+
+
+def ollama_chat(messages: list) -> str:
+    """Return the full response text (non-streaming)."""
+    with _post(messages, stream=False) as resp:
+        data = json.loads(resp.read().decode())
+    return data["message"]["content"].strip()
+
+
+def ollama_stream(messages: list):
+    """Yield response text chunks as they arrive."""
+    with _post(messages, stream=True) as resp:
+        for raw in resp:
+            chunk = json.loads(raw.decode())
+            content = chunk.get("message", {}).get("content", "")
+            if content:
+                yield content
+            if chunk.get("done"):
+                break
+
+
+# ── Prompts ───────────────────────────────────────────────────────────────────
+
+_SYS_CMD = (
+    f"You are an expert {SHELL} user on Linux. "
+    "Reply with ONLY the raw shell command the user asked for. "
+    "No explanations, no markdown, no code fences, no backticks. "
+    "The command may use pipes, redirections, or multiple lines if appropriate. "
+    "Output just the executable command itself."
+)
+
+_LEVEL_STYLE = {
+    "beginner":     (
+        "Assume no prior shell knowledge. Define every term. "
+        "Explain what each flag and symbol does in plain language."
+    ),
+    "intermediate": (
+        "Assume basic shell familiarity. Briefly explain each component; "
+        "skip only truly obvious things like 'ls lists files'."
+    ),
+    "expert": (
+        "Be maximally terse. One short phrase per component, no preamble, "
+        "no hand-holding. Skip anything a competent shell user already knows."
+    ),
+}
+
+def _sys_explain() -> str:
+    style = _LEVEL_STYLE.get(LEVEL.lower(), f"Tailor the explanation to a {LEVEL}-level user.")
+    return f"You are an expert {SHELL} user on Linux. {style}"
+
+
+def _suggest_messages(description: str) -> list:
+    return [
+        {"role": "system", "content": _SYS_CMD},
+        {"role": "user",   "content": f"Command to: {description}"},
+    ]
+
+
+def _explain_messages(description: str, command: str) -> list:
+    return [
+        {"role": "system", "content": _sys_explain()},
+        {"role": "user",   "content": (
+            f"Explain this {SHELL} command step by step:\n\n"
+            f"```\n{command}\n```\n\n"
+            f"Context: the user wanted to {description}."
+        )},
+    ]
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def strip_fences(text: str) -> str:
+    """Remove markdown code fences the LLM may add despite instructions."""
+    lines = text.splitlines()
+    if lines and lines[0].lstrip().startswith("```"):
+        lines = lines[1:]
+    if lines and lines[-1].strip() == "```":
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def show_command(command: str, overwrite_line: bool = False):
+    if overwrite_line:
+        _tty.write("\r\033[2K")   # erase the "Thinking…" line
+        _tty.flush()
+    else:
+        tprint()
+    for line in command.splitlines():
+        tprint(f"  {GREEN}{line}{RESET}")
+    tprint()
+
+
+# ── Help ──────────────────────────────────────────────────────────────────────
+
+def _default(var: str, default: str) -> str:
+    """Show current value, flagging when it was overridden via env."""
+    val = os.environ.get(var, default)
+    return val if val == default else f"{val}  {DIM}(default: {default}){RESET}"
+
+def show_help():
+    tprint(f"""{BOLD}Usage:{RESET}
+  suggest <description>
+  suggest -h | --help
+
+{BOLD}Description:{RESET}
+  Translates a plain-English description into a {SHELL} shell command
+  using a local LLM via Ollama.  The proposed command is displayed and
+  you can accept it, cancel, or ask for an explanation before deciding.
+
+{BOLD}Prompt keys:{RESET}
+  y  Accept — place the command on the shell line (ready to edit/run)
+  N  Cancel — discard and exit  {DIM}(default when pressing Enter){RESET}
+  e  Explain — ask the LLM to explain the command, then prompt again
+
+{BOLD}Environment variables:{RESET}
+  {BOLD}SUGGEST_MODEL{RESET}   Ollama model used for both suggestion and explanation
+                  {_default("SUGGEST_MODEL", "qwen2.5-coder:14b")}
+
+  {BOLD}SUGGEST_SHELL{RESET}   Target shell — used in prompts sent to the LLM
+                  {_default("SUGGEST_SHELL", "zsh")}
+
+  {BOLD}SUGGEST_LEVEL{RESET}   Explanation verbosity: beginner / intermediate / expert
+                    beginner     — defines every term, assumes no shell knowledge
+                    intermediate — brief per-component notes, skips obvious things
+                    expert       — maximally terse, one phrase per component
+                  {_default("SUGGEST_LEVEL", "expert")}
+
+  {BOLD}OLLAMA_URL{RESET}      Base URL of the Ollama server
+                  {_default("OLLAMA_URL", "http://localhost:11434")}
+
+{BOLD}Examples:{RESET}
+  suggest list python files modified in the last week
+  suggest show disk usage of each subdirectory sorted by size
+  SUGGEST_LEVEL=beginner suggest find files larger than 100 MB
+  SUGGEST_MODEL=llama3.2 suggest rename all jpg files to lowercase""")
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        show_help()
+        sys.exit(0 if len(sys.argv) > 1 else 1)
+
+    description = " ".join(sys.argv[1:])
+
+    tprint(f"{DIM}Asking {MODEL}…{RESET}", end="")
+    command = strip_fences(ollama_chat(_suggest_messages(description)))
+
+    first = True
+    while True:
+        show_command(command, overwrite_line=first)
+        first = False
+        tprint(
+            f"{BOLD}[y]{RESET} accept  "
+            f"{BOLD}[N]{RESET} cancel  "
+            f"{BOLD}[e]{RESET} explain  > ",
+            end="",
+        )
+
+        try:
+            choice = tread().lower()
+        except (KeyboardInterrupt, EOFError):
+            tprint("\nAborted.")
+            sys.exit(1)
+
+        if not choice or choice[0] == "n":
+            tprint("Cancelled.")
+            sys.exit(1)
+
+        if choice[0] == "y":
+            print(command)      # stdout → captured by the zsh wrapper → print -z
+            sys.exit(0)
+
+        elif choice[0] == "e":
+            tprint(f"\n{BOLD}Explanation:{RESET}\n")
+            try:
+                for chunk in ollama_stream(_explain_messages(description, command)):
+                    _tty.write(chunk)
+                    _tty.flush()
+            except KeyboardInterrupt:
+                tprint(f"\n{DIM}(interrupted){RESET}")
+                sys.exit(1)
+            tprint("\n")
+            # loop back — show the command again and ask
+
+        else:
+            tprint("Please enter y, n, or e.")
+
+
+if __name__ == "__main__":
+    main()
